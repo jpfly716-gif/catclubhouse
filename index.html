@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arm Swing Arena</title>
+<style>
+body{margin:0;background:#10202c;color:#fff;font:16px system-ui,sans-serif}
+#info{position:fixed;top:16px;left:16px;right:16px;pointer-events:none}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="info"><h2>Arm Swing Arena</h2>
+Put on your headset and press <b>Enter VR</b>.<br>
+Push off the ground and walls with your hands to move. Right stick turns.<br>
+Grab all the gold orbs. Don't let the red drone tag you.</div>
+
+<script id="physics">
+// ---------- movement physics (no graphics code in here) ----------
+const CFG={hand:0.07,body:0.22,gravity:9.8,jump:1.2,maxSpeed:7.5,reach:1.1};
+const v=(x=0,y=0,z=0)=>({x,y,z});
+const add=(a,b)=>v(a.x+b.x,a.y+b.y,a.z+b.z), sub=(a,b)=>v(a.x-b.x,a.y-b.y,a.z-b.z);
+const mul=(a,s)=>v(a.x*s,a.y*s,a.z*s), dot=(a,b)=>a.x*b.x+a.y*b.y+a.z*b.z, len=a=>Math.hypot(a.x,a.y,a.z);
+
+// If a sphere overlaps a box, return the push that gets it out.
+function pushOut(p,r,b){
+  const c=v(Math.max(b.min.x,Math.min(p.x,b.max.x)),Math.max(b.min.y,Math.min(p.y,b.max.y)),Math.max(b.min.z,Math.min(p.z,b.max.z)));
+  const d=sub(p,c), l=len(d);
+  if(l>=r) return null;
+  if(l>1e-6){const n=mul(d,1/l);return {n,depth:r-l};}
+  let best=null;                       // centre is inside the box
+  for(const k of ['x','y','z']) for(const s of [-1,1]){
+    const depth=(s<0?p[k]-b.min[k]:b.max[k]-p[k])+r;
+    if(!best||depth<best.depth){const n=v();n[k]=s;best={n,depth};}
+  }
+  return best;
+}
+// Move a hand from a to b in small steps; stop at the first surface.
+function sweep(a,b,boxes){
+  const d=sub(b,a), steps=Math.max(1,Math.ceil(len(d)/(CFG.hand*0.5)));
+  for(let i=1;i<=steps;i++){
+    let p=add(a,mul(d,i/steps)), n=null;
+    for(const box of boxes){const h=pushOut(p,CFG.hand,box);if(h){p=add(p,mul(h.n,h.depth));n=h.n;}}
+    if(n) return {pos:p,n};
+  }
+  return {pos:b,n:null};
+}
+function newState(spawn){return {rig:{...spawn},vel:v(),hands:[{pos:null,n:null},{pos:null,n:null}],history:[],holding:false};}
+
+// head and hands are offsets from the rig, already rotated into world directions.
+function step(s,head,hands,boxes,dt){
+  const before={...s.rig};
+  const moves=[];
+  hands.forEach((off,i)=>{
+    const h=s.hands[i];
+    if(!off){h.pos=null;h.n=null;return;}
+    const target=add(s.rig,off);
+    if(h.n){ // planted: let go when the real hand pulls away from the surface
+      const d=sub(target,h.pos);
+      if(dot(d,h.n)>0.02) h.n=null;
+      else if(len(d)>CFG.reach){h.n=null;h.pos=null;}
+    }
+    if(!h.n){
+      const r=sweep(h.pos||add(s.rig,head),target,boxes);
+      h.pos=r.pos;h.n=r.n;
+    }
+    if(h.n) moves.push(sub(h.pos,target));
+  });
+
+  if(moves.length){
+    let m=moves.reduce(add,v());
+    s.rig=add(s.rig,mul(m,1/moves.length));
+    s.vel=v();
+  }else{
+    if(s.holding){ // just pushed off: keep the momentum
+      let avg=s.history.reduce(add,v());
+      avg=mul(avg,CFG.jump/Math.max(1,s.history.length));
+      const sp=len(avg);
+      s.vel=sp>CFG.maxSpeed?mul(avg,CFG.maxSpeed/sp):avg;
+    }
+    s.vel.y-=CFG.gravity*dt;
+    s.rig=add(s.rig,mul(s.vel,dt));
+  }
+
+  // keep head and lower body out of solid things
+  let grounded=false;
+  for(let it=0;it<3;it++){
+    for(const part of [()=>add(s.rig,head),()=>v(s.rig.x+head.x,s.rig.y+CFG.body,s.rig.z+head.z)]){
+      for(const box of boxes){
+        const h=pushOut(part(),CFG.body,box);
+        if(!h) continue;
+        s.rig=add(s.rig,mul(h.n,h.depth));
+        const into=dot(s.vel,h.n);
+        if(into<0) s.vel=sub(s.vel,mul(h.n,into));
+        if(h.n.y>0.7) grounded=true;
+      }
+    }
+  }
+  if(grounded&&!moves.length){const f=Math.max(0,1-8*dt);s.vel.x*=f;s.vel.z*=f;}
+
+  if(moves.length){s.history.push(mul(sub(s.rig,before),1/dt));if(s.history.length>8)s.history.shift();}
+  else s.history=[];
+  s.holding=moves.length>0;
+  hands.forEach((off,i)=>{const h=s.hands[i];if(off&&!h.n)h.pos=sweep(h.pos,add(s.rig,off),boxes).pos;});
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.append(renderer.domElement,VRButton.createButton(renderer));
+
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x87c5eb);
+scene.fog=new THREE.Fog(0x87c5eb,25,60);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.05,100);
+camera.position.set(0,1.6,0);
+const rig=new THREE.Group();rig.add(camera);scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff,0x445533,2));
+const sun=new THREE.DirectionalLight(0xffffff,1.2);sun.position.set(5,10,3);scene.add(sun);
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+
+// ---------- level: every box is solid and climbable ----------
+const boxes=[];
+function block(x,y,z,w,h,d,color){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,z);
+  m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry),new THREE.LineBasicMaterial({color:0x222222})));
+  scene.add(m);
+  boxes.push({min:{x:x-w/2,y:y-h/2,z:z-d/2},max:{x:x+w/2,y:y+h/2,z:z+d/2}});
+}
+block(0,-0.5,0, 30,1,30, 0x4f8f45);                       // ground
+for(const [x,z,w,d] of [[0,-15,30,1],[0,15,30,1],[-15,0,1,30],[15,0,1,30]]) block(x,2.5,z,w,5,d,0x6b6f7a);
+block(0,0.4,-5, 3,0.8,3, 0xb5824a);
+block(4,0.75,-8, 3,1.5,3, 0xb5824a);
+block(0,1.2,-11, 3,2.4,3, 0xb5824a);
+block(-6,1.5,-6, 1,3,6, 0x8a5a8f);
+block(7,2,2, 1.2,4,1.2, 0x7a4f2a);  block(7,4.1,2, 3,0.3,3, 0x3f7f3a);
+block(-7,1.5,5, 1.2,3,1.2, 0x7a4f2a); block(-7,3.1,5, 3,0.3,3, 0x3f7f3a);
+block(2,0.6,7, 6,1.2,1, 0x8a5a8f);
+
+// ---------- hands ----------
+const skin=new THREE.MeshLambertMaterial({color:0x3bd1c4});
+const grips=[0,1].map(i=>{const g=renderer.xr.getControllerGrip(i);rig.add(g);
+  g.addEventListener('connected',e=>{g.userData.source=e.data;});
+  g.addEventListener('disconnected',()=>{g.userData.source=null;});return g;});
+const handMeshes=[0,1].map(()=>{const m=new THREE.Mesh(new THREE.SphereGeometry(CFG.hand,16,12),skin);m.visible=false;scene.add(m);return m;});
+
+// ---------- game ----------
+const orbSpots=[[0,1.5,-5],[4,2.2,-8],[0,3.1,-11],[-6,3.7,-6],[7,4.9,2],[-7,3.9,5],[2,1.9,7],[-11,0.8,-11],[11,0.8,-11],[11,0.8,11]];
+const orbs=orbSpots.map(p=>{const m=new THREE.Mesh(new THREE.IcosahedronGeometry(0.2,1),new THREE.MeshBasicMaterial({color:0xffd23f}));m.position.set(...p);scene.add(m);return m;});
+const drone=new THREE.Mesh(new THREE.OctahedronGeometry(0.35),new THREE.MeshBasicMaterial({color:0xff3b30}));scene.add(drone);
+const canvas=document.createElement('canvas');canvas.width=1024;canvas.height=256;
+const tex=new THREE.CanvasTexture(canvas);tex.colorSpace=THREE.SRGBColorSpace;
+const sign=new THREE.Mesh(new THREE.PlaneGeometry(4,1),new THREE.MeshBasicMaterial({map:tex}));
+sign.position.set(0,3.6,-14.4);scene.add(sign);
+
+const spawn={x:0,y:0.01,z:0};
+let state,yaw=0,time=0,score=0,won=false,best=null,message='',messageUntil=0,shown='',turnReady=true,safeUntil=3;
+function respawn(){state=newState(spawn);drone.position.set(10,2,10);safeUntil=time+4;}
+function restart(){time=0;score=0;won=false;orbs.forEach(o=>o.visible=true);respawn();}
+restart();
+renderer.xr.addEventListener('sessionstart',restart);
+
+function drawSign(){
+  const line1=won?`You got them all in ${time.toFixed(1)}s!`:`Orbs ${score}/${orbs.length}   Time ${Math.floor(time)}s`;
+  const line2=won?'Pull a trigger to play again':time<messageUntil?message:best?`Best ${best.toFixed(1)}s`:'Push with your hands to move';
+  if(line1+line2===shown) return; shown=line1+line2;
+  const c=canvas.getContext('2d');
+  c.fillStyle='#14202b';c.fillRect(0,0,1024,256);
+  c.fillStyle='#fff';c.textAlign='center';
+  c.font='bold 72px sans-serif';c.fillText(line1,512,110);
+  c.font='48px sans-serif';c.fillText(line2,512,200);
+  tex.needsUpdate=true;
+}
+
+const clock=new THREE.Clock(), up=new THREE.Vector3(0,1,0);
+renderer.setAnimationLoop((_,frame)=>{
+  const dt=Math.min(clock.getDelta(),1/30);
+  const pose=frame&&frame.getViewerPose(renderer.xr.getReferenceSpace());
+  if(pose){
+    const q=new THREE.Quaternion().setFromAxisAngle(up,yaw);
+    const rot=p=>new THREE.Vector3(p.x,p.y,p.z).applyQuaternion(q);
+    let stick=0,trigger=false;
+    for(const g of grips){
+      const src=g.userData.source;if(!src||!src.gamepad)continue;
+      if(src.handedness==='right') stick=src.gamepad.axes[2]||0;
+      if(src.gamepad.buttons[0]?.pressed) trigger=true;
+    }
+    if(Math.abs(stick)<0.3) turnReady=true;
+    else if(turnReady&&Math.abs(stick)>0.7){        // snap turn around your head
+      turnReady=false;
+      const old=rot(pose.transform.position);
+      yaw-=Math.sign(stick)*Math.PI/6;
+      q.setFromAxisAngle(up,yaw);
+      const now=rot(pose.transform.position);
+      state.rig.x+=old.x-now.x;state.rig.z+=old.z-now.z;
+      state.hands.forEach(h=>{h.pos=null;h.n=null;});
+    }
+    const head=rot(pose.transform.position);
+    const offs=grips.map(g=>g.userData.source&&g.visible?rot(g.position):null);
+    step(state,head,offs,boxes,dt);
+    if(state.rig.y<-8) respawn();
+    rig.position.copy(state.rig);rig.rotation.y=yaw;
+    state.hands.forEach((h,i)=>{handMeshes[i].visible=!!h.pos;if(h.pos)handMeshes[i].position.copy(h.pos);});
+
+    if(!won){
+      time+=dt;
+      const me=new THREE.Vector3().copy(state.rig).add(head);
+      for(const o of orbs){
+        if(!o.visible)continue;
+        o.rotation.y+=dt*2;
+        const near=o.position.distanceTo(me)<0.55||state.hands.some(h=>h.pos&&o.position.distanceTo(h.pos)<0.35);
+        if(near){o.visible=false;score++;}
+      }
+      if(score===orbs.length){won=true;best=best?Math.min(best,time):time;}
+      if(time>safeUntil){
+        const speed=1+score*0.15;
+        drone.position.add(me.clone().sub(drone.position).normalize().multiplyScalar(speed*dt));
+        if(drone.position.distanceTo(me)<0.5){
+          const got=orbs.filter(o=>!o.visible);
+          if(got.length){got[got.length-1].visible=true;score--;}
+          message='Tagged! You dropped an orb';messageUntil=time+3;respawn();
+        }
+      }
+      drone.rotation.y+=dt*4;
+    }else if(trigger) restart();
+  }
+  drawSign();
+  renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
